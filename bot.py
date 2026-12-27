@@ -6,7 +6,7 @@ Strategy (designed for MPPM gamma=10, which punishes variance hard):
   0.20-0.80 with a tight Polymarket book, ending at least 8 days out so no
   contract resolves inside the race window. Re-picked once a day; contracts
   already held keep being managed.
-- Prices: mid of best bid/ask from Polymarket's public CLOB API (no key);
+- Prices: mid of best bid/ask from Polymarket's public gamma API (no key);
   predicted.gg itself serves no quotes. Contract symbols are matched to
   Polymarket tokens by the slug-derived name predicted.gg uses.
 - Signal: momentum in logit(price) space over the bot's own samples, which
@@ -25,6 +25,7 @@ Paper trading only: predicted.gg simulated funds, no real money.
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
@@ -59,18 +60,47 @@ def log(*args):
 
 
 def http_json(url, payload=None, headers=None, timeout=25):
+    # requests/urllib3 survives this machine's proxy on large responses
+    # where urllib truncates them (IncompleteRead); fall back to urllib.
+    try:
+        import requests
+    except ImportError:
+        requests = None
+    if requests is not None:
+        last_exc = None
+        for attempt in range(4):
+            try:
+                resp = requests.request(
+                    "POST" if payload is not None else "GET", url, json=payload,
+                    headers={"Accept": "application/json",
+                             "User-Agent": "Mozilla/5.0 northstar-bot/1.0",
+                             **(headers or {})}, timeout=timeout)
+                if resp.status_code >= 400:
+                    raise urllib.error.HTTPError(
+                        url, resp.status_code, resp.text[:300], None, None)
+                return resp.json()
+            except urllib.error.HTTPError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(2 * (attempt + 1))
+        raise last_exc
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
         url, data=data, method="POST" if payload is not None else "GET",
         headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0 northstar-bot/1.0",
+                 "Accept-Encoding": "gzip", "Connection": "close",
                  **(headers or {})})
     if data is not None:
         req.add_header("Content-Type", "application/json")
     last_exc = None
-    for attempt in range(3):
+    for attempt in range(6):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode())
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                return json.loads(raw.decode())
         except urllib.error.HTTPError:
             raise
         except Exception as exc:  # predicted.gg sometimes drops a connection
@@ -115,25 +145,20 @@ def find_contracts(wanted):
                     if market.get("endDate"):
                         ends = datetime.fromisoformat(
                             market["endDate"].replace("Z", "+00:00")).timestamp()
+                    # Gamma carries bestBid/bestAsk for the YES side; the
+                    # NO side mirrors it (bid = 1 - yes ask, and vice versa).
+                    yes_bid = float(market.get("bestBid") or 0.0)
+                    yes_ask = float(market.get("bestAsk") or 0.0)
+                    if side == "YES":
+                        bid, ask = yes_bid, yes_ask
+                    else:
+                        bid, ask = 1.0 - yes_ask, 1.0 - yes_bid
                     found[symbol] = {"token": token,
                                      "volume": float(market.get("volume24hr") or 0.0),
-                                     "ends_at": ends}
+                                     "ends_at": ends, "bid": bid, "ask": ask}
         if len(markets) < 100 or len(found) == len(wanted):
             break
     return found
-
-
-def fetch_books(tokens):
-    if not tokens:
-        return {}
-    books = {}
-    for doc in http_json("https://clob.polymarket.com/books",
-                         [{"token_id": t} for t in tokens]):
-        bids = [float(x["price"]) for x in doc.get("bids") or []]
-        asks = [float(x["price"]) for x in doc.get("asks") or []]
-        if bids and asks:
-            books[doc["asset_id"]] = (max(bids), min(asks))
-    return books
 
 
 def logit(p):
@@ -177,7 +202,9 @@ class Bot:
     def pick_contracts(self):
         listed, cursor = [], ""
         while True:
-            path = "/v1/instruments?asset_class=prediction&resolution_status=open&limit=500"
+            # Small pages: limit=500 responses arrive truncated
+            # (IncompleteRead) from api.predicted.gg.
+            path = "/v1/instruments?asset_class=prediction&resolution_status=open&limit=100"
             if cursor:
                 path += "&cursor=" + urllib.parse.quote(cursor, safe="")
             page = api(path)
@@ -191,17 +218,16 @@ class Bot:
         ends_after = time.time() + 8 * DAY
         ranked = sorted((s for s, c in contracts.items() if c["ends_at"] > ends_after),
                         key=lambda s: contracts[s]["volume"], reverse=True)
-        books = fetch_books([contracts[s]["token"] for s in ranked[:60]])
         picks = []
         for symbol in ranked[:60]:
-            token = contracts[symbol]["token"]
-            if token not in books:
+            info = contracts[symbol]
+            bid, ask = info["bid"], info["ask"]
+            if not (0.0 < bid < ask < 1.0):
                 continue
-            bid, ask = books[token]
             mid = (bid + ask) / 2.0
             if 0.20 <= mid <= 0.80 and ask - bid <= 0.04:
                 picks.append(symbol)
-                self.tokens[symbol] = token
+                self.tokens[symbol] = info["token"]
             if len(picks) >= PICKS:
                 break
         return picks
@@ -234,13 +260,14 @@ class Bot:
         held = [s for s, (q, _) in positions.items()
                 if q > 0 and s.endswith("_YES.POLYMARKET")]
         symbols = list(dict.fromkeys([*held, *self.state["picks"]]))
-        unknown = [s for s in symbols if s not in self.tokens]
-        if unknown:
-            for symbol, info in find_contracts(unknown).items():
-                self.tokens[symbol] = info["token"]
-        books = fetch_books([self.tokens[s] for s in symbols if s in self.tokens])
-        prices = {s: sum(books[self.tokens[s]]) / 2.0
-                  for s in symbols if self.tokens.get(s) in books}
+        # Refresh prices from gamma bestBid/bestAsk in one scan; the CLOB
+        # books endpoint times out through this machine's proxy.
+        found = find_contracts(symbols) if symbols else {}
+        for symbol, info in found.items():
+            self.tokens[symbol] = info["token"]
+        prices = {s: (info["bid"] + info["ask"]) / 2.0
+                  for s, info in found.items()
+                  if 0.0 < info["bid"] < info["ask"] < 1.0}
 
         now = time.time()
         targets = {}
