@@ -66,8 +66,17 @@ def http_json(url, payload=None, headers=None, timeout=25):
                  **(headers or {})})
     if data is not None:
         req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    last_exc = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:  # predicted.gg sometimes drops a connection
+            last_exc = exc
+            time.sleep(2 * (attempt + 1))
+    raise last_exc
 
 
 def api(path, payload=None):
