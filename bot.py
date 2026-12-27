@@ -219,7 +219,7 @@ class Bot:
         ranked = sorted((s for s, c in contracts.items() if c["ends_at"] > ends_after),
                         key=lambda s: contracts[s]["volume"], reverse=True)
         picks = []
-        for symbol in ranked[:60]:
+        for symbol in ranked[:150]:
             info = contracts[symbol]
             bid, ask = info["bid"], info["ask"]
             if not (0.0 < bid < ask < 1.0):
@@ -284,7 +284,7 @@ class Bot:
                 trend = 0.0
             if trend > 0.08 or (qty > 0 and trend > -0.05):
                 targets[symbol] = PER_NAME_CAP
-            elif qty <= 0 and len(hist) < 6 and 0.35 <= price <= 0.65:
+            elif qty <= 0 and len(hist) < 6 and 0.25 <= price <= 0.75:
                 # Starter tranche: a diversified half-size position in a
                 # liquid near-even contract while history builds. It is
                 # topped up only on confirmed logit momentum and cut on
